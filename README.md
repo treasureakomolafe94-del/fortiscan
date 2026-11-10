@@ -17,7 +17,7 @@ Privacy: raw scan results are kept in memory for one hour only. The database sto
 Requirements: Python 3.10+, Docker.
 
 ```bash
-git clone <this repo's URL>
+git clone treasureakomolafe94-del/fortiscan
 cd <repo folder>
 
 # 1. Backend
@@ -65,7 +65,10 @@ To reset: `docker rm -f juice-hardened juice-shop`, then run step 3 again.
 - Never commit `.env`. It is listed in `.gitignore`.
 
 ## Team
-Group H, CYBERGs 5.0. Add team member names here.
+Group H, CYBERGs 5.0.
+## Akomolafe Emmanuel Treasure
+## Nasir Khalilurahman Adewale Semako, 
+## Emmanuel Hayford
 
 ## Roadmap
 Phishing and message checker, heavier scanners (ZAP, Nuclei), scheduled rescans, PDF export, team workspaces, email verification.
