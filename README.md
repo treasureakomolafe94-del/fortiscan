@@ -1,66 +1,71 @@
-![gophish logo](https://raw.github.com/gophish/gophish/master/static/images/gophish_purple.png)
+# FortiScan
 
-Gophish
-=======
+A free security scanner for non-technical startup founders. It checks a website you own for the weaknesses attack bots look for, explains each finding in plain language, gives a score, and lets you rescan until you reach the goal.
 
-![Build Status](https://github.com/gophish/gophish/workflows/CI/badge.svg) [![GoDoc](https://godoc.org/github.com/gophish/gophish?status.svg)](https://godoc.org/github.com/gophish/gophish)
+Built for CYBERGs 5.0 (Week 4 prototype).
 
-Gophish: Open-Source Phishing Toolkit
+## How it works
+1. Create an account and add a site.
+2. Prove you own it (DNS TXT record or a text file on the site).
+3. FortiScan runs non-intrusive checks: HTTPS and certificate, security headers, CORS, cookies, version leaks, exposed files such as `.env` and `.git`.
+4. An AI model (Gemini) rewrites the findings in plain language. If the AI is unavailable, built-in explanations are used.
+5. Fix the issues and rescan. Score history shows your progress.
 
-[Gophish](https://getgophish.com) is an open-source phishing toolkit designed for businesses and penetration testers. It provides the ability to quickly and easily setup and execute phishing engagements and security awareness training.
+Privacy: raw scan results are kept in memory for one hour only. The database stores accounts, an activity log, and each scan's score and finding IDs.
 
-### Install
+## Run it (Linux or macOS)
+Requirements: Python 3.10+, Docker.
 
-Installation of Gophish is dead-simple - just download and extract the zip containing the [release for your system](https://github.com/gophish/gophish/releases/), and run the binary. Gophish has binary releases for Windows, Mac, and Linux platforms.
+```bash
+git clone <this repo's URL>
+cd <repo folder>
 
-### Building From Source
-**If you are building from source, please note that Gophish requires Go v1.10 or above!**
+# 1. Backend
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cd ..
 
-To build Gophish from source, simply run ```go install github.com/gophish/gophish@latest``` and ```cd``` into the project source directory. Then, run ```go build```. After this, you should have a binary called ```gophish``` in the current directory.
+# 2. Settings
+cp .env.example .env
+# Open .env and add your own Gemini API key (free at aistudio.google.com).
+# The app also works with the key left empty: it uses the built-in explanations.
 
-### Docker
-You can also use Gophish via the official Docker container [here](https://hub.docker.com/r/gophish/gophish/).
+# 3. Practice target (deliberately vulnerable, local only)
+docker run -d --name juice-shop -p 127.0.0.1:3000:3000 bkimminich/juice-shop
 
-### Setup
-After running the Gophish binary, open an Internet browser to https://localhost:3333 and login with the default username and password listed in the log output.
-e.g.
+# 4. Start FortiScan
+cd backend
+uvicorn main:app --host 127.0.0.1 --port 8000
 ```
-time="2020-07-29T01:24:08Z" level=info msg="Please login with the username admin and the password 4304d5255378177d"
+
+Open http://127.0.0.1:8000, create an account, click **Use demo target**, then **Scan now**.
+
+## Before and after demo
+`hardened.conf` puts a small nginx proxy in front of Juice Shop that fixes several issues, so a rescan shows the score rise.
+
+```bash
+# Run a first scan of the vulnerable app, then:
+docker stop juice-shop && docker rm juice-shop
+docker run -d --name juice-shop -p 127.0.0.1:3100:3000 bkimminich/juice-shop
+docker run -d --name juice-hardened -p 127.0.0.1:3000:80 \
+  --add-host=host.docker.internal:host-gateway \
+  -v "$PWD/hardened.conf":/etc/nginx/conf.d/default.conf:ro nginx:alpine
+# Scan localhost:3000 again.
 ```
 
-Releases of Gophish prior to v0.10.1 have a default username of `admin` and password of `gophish`.
+To reset: `docker rm -f juice-hardened juice-shop`, then run step 3 again.
 
-### Documentation
+## Safety
+- Only scans domains the user has proven they own.
+- Rate limited, and refuses private or internal addresses.
+- Checks are plain GET requests with no exploitation.
+- Demo target mode (`DEMO_MODE=1`) is for local use only. Set `DEMO_MODE=0` anywhere else.
+- Never commit `.env`. It is listed in `.gitignore`.
 
-Documentation can be found on our [site](http://getgophish.com/documentation). Find something missing? Let us know by filing an issue!
+## Team
+Group H, CYBERGs 5.0. Add team member names here.
 
-### Issues
-
-Find a bug? Want more features? Find something missing in the documentation? Let us know! Please don't hesitate to [file an issue](https://github.com/gophish/gophish/issues/new) and we'll get right on it.
-
-### License
-```
-Gophish - Open-Source Phishing Framework
-
-The MIT License (MIT)
-
-Copyright (c) 2013 - 2020 Jordan Wright
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software ("Gophish Community Edition") and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-```
+## Roadmap
+Phishing and message checker, heavier scanners (ZAP, Nuclei), scheduled rescans, PDF export, team workspaces, email verification.
