@@ -14,11 +14,15 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Maximum password length accepted (prevents hash-DoS via pbkdf2 with huge inputs)
+MAX_PASSWORD = 128
+
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
@@ -30,17 +34,31 @@ DB = Path(__file__).with_name("app.db")
 INDEX = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
 ASSETS = Path(__file__).resolve().parent.parent / "frontend" / "assets"
 TARGET_SCORE = 80
-DEMO_MODE = os.getenv("DEMO_MODE", "1") == "1"
+# DEMO_MODE defaults to off — must be explicitly enabled for local development.
+# Never leave this on in a deployed environment.
+DEMO_MODE = os.getenv("DEMO_MODE", "0") == "1"
 DEMO = {"localhost:3000": "http://127.0.0.1:3000"}  # intentionally vulnerable OWASP Juice Shop
 RESULTS = {}  # scan_id -> status/report, memory only, pruned after 1 hour
 
 app = FastAPI(title="FortiScan")
 app.mount("/assets", StaticFiles(directory=ASSETS, check_dir=False), name="assets")
 
+# Restrict cross-origin access to the app's own origin.
+# In production replace the localhost origin with your real domain.
+_ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://127.0.0.1:8000").split(",")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 def q(sql, args=(), many=False):
     with closing(sqlite3.connect(DB)) as c:
         c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
         cur = c.execute(sql, args)
         c.commit()
         rows = cur.fetchall()
@@ -48,15 +66,21 @@ def q(sql, args=(), many=False):
 
 
 with closing(sqlite3.connect(DB)) as _c:
+    _c.execute("PRAGMA journal_mode=WAL")
     _c.executescript("""
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE, pw TEXT, salt TEXT, dev_id TEXT);
-    CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER);
+    CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER, created_at REAL);
     CREATE TABLE IF NOT EXISTS domains(id INTEGER PRIMARY KEY, user_id INTEGER, domain TEXT, token TEXT,
         verified INTEGER DEFAULT 0, method TEXT, UNIQUE(user_id, domain));
     CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, user_id INTEGER, domain TEXT, ts REAL,
         score INTEGER, counts TEXT, finding_ids TEXT);
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, user_id INTEGER, action TEXT, domain TEXT, ts REAL);
     """)
+    # Migrate: add created_at to sessions if it was created by an older schema
+    cols = {row[1] for row in _c.execute("PRAGMA table_info(sessions)")}
+    if "created_at" not in cols:
+        _c.execute("ALTER TABLE sessions ADD COLUMN created_at REAL")
+        _c.commit()
 
 
 def log(uid, action, domain=""):
@@ -78,8 +102,16 @@ def current_user(authorization: str = Header(default="")):
 def norm(d):
     d = re.sub(r"^https?://", "", d.strip().lower()).split("/")[0]
     host = d.split(":")[0]
+    # Reject bare IPv4 literals (they have no dots-as-labels and are all digits/dots)
+    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+        raise HTTPException(400, "Enter a domain name, not an IP address.")
     if not re.fullmatch(r"[a-z0-9.-]+(:\d{1,5})?", d) or not (host == "localhost" or "." in host):
         raise HTTPException(400, "Enter a valid domain, like example.com")
+    # Validate port is within the legal range
+    if ":" in d:
+        port = int(d.split(":")[1])
+        if not (1 <= port <= 65535):
+            raise HTTPException(400, "Port must be between 1 and 65535.")
     return d
 
 
@@ -100,8 +132,18 @@ def home():
 @app.post("/auth/register")
 def register(c: Cred):
     email = c.email.strip().lower()
-    if "@" not in email or len(c.password) < 8:
-        raise HTTPException(400, "Use a valid email and a password of at least 8 characters.")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(400, "Use a valid email address.")
+    if len(c.password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters.")
+    if len(c.password) > MAX_PASSWORD:
+        raise HTTPException(400, f"Password must be at most {MAX_PASSWORD} characters.")
+    # Rate limit: max 5 registrations with this email per hour (spam guard)
+    recent = q("SELECT COUNT(*) AS n FROM audit WHERE action='register_attempt' AND domain=? AND ts>?",
+                (email, time.time() - 3600))
+    if recent["n"] >= 5:
+        raise HTTPException(429, "Too many registration attempts. Try again later.")
+    q("INSERT INTO audit(user_id, action, domain, ts) VALUES(?,?,?,?)", (0, "register_attempt", email, time.time()))
     if q("SELECT id FROM users WHERE email=?", (email,)):
         raise HTTPException(400, "That email is already registered.")
     salt = secrets.token_hex(16)
@@ -112,13 +154,31 @@ def register(c: Cred):
 
 @app.post("/auth/login")
 def login(c: Cred):
+    # Rate limit: max 10 login attempts per email per minute
+    recent = q("SELECT COUNT(*) AS n FROM audit WHERE action='login_attempt' AND domain=? AND ts>?",
+                (c.email.strip().lower(), time.time() - 60))
+    if recent["n"] >= 10:
+        raise HTTPException(429, "Too many login attempts. Wait a minute and try again.")
+    # Always log the attempt before checking credentials (counts failed attempts too)
     u = q("SELECT * FROM users WHERE email=?", (c.email.strip().lower(),))
+    if u:
+        log(u["id"], "login_attempt", c.email.strip().lower())
+    # Reject oversized passwords before the expensive hash
+    if len(c.password) > MAX_PASSWORD:
+        raise HTTPException(401, "Email or password is incorrect.")
     if not (u and hmac.compare_digest(u["pw"], hash_pw(c.password, u["salt"]))):
         raise HTTPException(401, "Email or password is incorrect.")
     token = secrets.token_urlsafe(32)
-    q("INSERT INTO sessions(token, user_id) VALUES(?,?)", (token, u["id"]))
+    q("INSERT INTO sessions(token, user_id, created_at) VALUES(?,?,?)", (token, u["id"], time.time()))
     log(u["id"], "login")
     return {"token": token}
+
+
+@app.post("/auth/logout")
+def logout(uid: int = Depends(current_user), authorization: str = Header(default="")):
+    token = authorization.removeprefix("Bearer ").strip()
+    q("DELETE FROM sessions WHERE token=?", (token,))
+    return {"ok": True}
 
 
 def instructions(domain, token):
@@ -269,7 +329,16 @@ def report(scan_id: str, uid: int = Depends(current_user)):
 @app.get("/history")
 def history(domain: str, uid: int = Depends(current_user)):
     rows = q("SELECT ts, score, counts FROM scans WHERE user_id=? AND domain=? ORDER BY ts", (uid, norm(domain)), many=True)
-    return [{"ts": r["ts"], "score": r["score"], "counts": dict(p.split(":") for p in r["counts"].split(","))} for r in rows]
+    result = []
+    for r in rows:
+        # Safely parse "key:value,key:value" — skip any malformed pairs
+        counts = {}
+        for part in (r["counts"] or "").split(","):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                counts[k] = v
+        result.append({"ts": r["ts"], "score": r["score"], "counts": counts})
+    return result
 
 
 @app.get("/audit")

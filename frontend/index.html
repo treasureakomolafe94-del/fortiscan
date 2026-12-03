@@ -265,7 +265,9 @@ $("authform").onsubmit = async ev => {
   b.disabled = false;
 };
 function logout() {
+  const t = token;
   token = ""; try { sessionStorage.removeItem("ls_token"); } catch (e) {}
+  if (t) fetch("/auth/logout", {method: "POST", headers: {Authorization: "Bearer " + t}}).catch(() => {});
   $("app").classList.add("hidden"); $("splash").classList.add("hidden"); $("auth").classList.remove("hidden");
   $("pw").value = ""; lastReport = null;
   $("rep").innerHTML = '<p class="empty">No report yet. Scan a site to see your results here.</p>';
